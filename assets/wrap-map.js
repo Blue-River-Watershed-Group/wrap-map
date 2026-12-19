@@ -102,15 +102,18 @@
     return null;
   }
 
-  function pathOptions(sym, patternId) {
+  // Leaflet path options for a symbol. For polygons, `pass` picks which fill pass to draw
+  // (see fillPasses); the outline is drawn only with the top pass (0).
+  function pathOptions(sym, pass = 0, patternId = null) {
     if (!sym) return { stroke: false, fill: false };
-    const s = sym.stroke;
+    const s = pass === 0 ? sym.stroke : null;
     const o = s
       ? { stroke: true, color: s.color, opacity: s.opacity, weight: s.weight, dashArray: s.dash || null, lineCap: "round", lineJoin: "round" }
       : { stroke: false };
     if (sym.kind === "fill") {
-      if (patternId) Object.assign(o, { fill: true, fillColor: `url(#${patternId})`, fillOpacity: 1 });
-      else if (sym.fill) Object.assign(o, { fill: true, fillColor: sym.fill, fillOpacity: sym.fillOpacity });
+      const fp = fillPasses(sym)[pass];
+      if (fp && fp.hatch) Object.assign(o, { fill: true, fillColor: `url(#${patternId})`, fillOpacity: 1 });
+      else if (fp) Object.assign(o, { fill: true, fillColor: fp.fill, fillOpacity: fp.fillOpacity });
       else o.fill = false;
     } else if (sym.kind === "marker") {
       Object.assign(o, { radius: sym.size / 2, fill: !!sym.fill, fillColor: sym.fill, fillOpacity: sym.fillOpacity });
@@ -122,35 +125,40 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  // Builds an SVG <pattern> for a CIM / esriSFS hatch fill. Multiple hatch layers are combined
-  // into one tile sized to the widest separation; ArcGIS rotation is counter-clockwise from
-  // horizontal, SVG's is clockwise.
-  function makeHatchPattern(id, hatches) {
-    const size = Math.max(...hatches.map((h) => h.separation));
+  // Builds an SVG <pattern> for one hatch layer: a single line per tile, rotated as a whole.
+  // ArcGIS rotation is counter-clockwise from horizontal, SVG's is clockwise.
+  function makeHatchPattern(id, h) {
+    const size = h.separation;
     const p = document.createElementNS(SVG_NS, "pattern");
     p.setAttribute("id", id);
     p.setAttribute("patternUnits", "userSpaceOnUse");
     p.setAttribute("width", size);
     p.setAttribute("height", size);
-    p.setAttribute("patternTransform", `rotate(${-(hatches[0].rotation || 0)})`);
-    for (const h of hatches) {
-      for (let y = h.separation / 2; y < size; y += h.separation) {
-        const ln = document.createElementNS(SVG_NS, "line");
-        ln.setAttribute("x1", 0);
-        ln.setAttribute("x2", size);
-        ln.setAttribute("y1", y);
-        ln.setAttribute("y2", y);
-        ln.setAttribute("stroke", h.color);
-        ln.setAttribute("stroke-opacity", h.opacity);
-        ln.setAttribute("stroke-width", h.weight);
-        p.appendChild(ln);
-      }
-    }
+    p.setAttribute("patternTransform", `rotate(${-(h.rotation || 0)})`);
+    const ln = document.createElementNS(SVG_NS, "line");
+    ln.setAttribute("x1", 0);
+    ln.setAttribute("x2", size);
+    ln.setAttribute("y1", size / 2);
+    ln.setAttribute("y2", size / 2);
+    ln.setAttribute("stroke", h.color);
+    ln.setAttribute("stroke-opacity", h.opacity);
+    ln.setAttribute("stroke-width", h.weight);
+    p.appendChild(ln);
     return p;
   }
 
+  // A polygon symbol's fills, top-most first: each hatch layer (ArcGIS lists them top-down),
+  // then the solid fill underneath. Each pass is drawn as its own path so hatches with
+  // different rotations/spacings (e.g. cross-hatch) stack instead of being merged.
+  function fillPasses(sym) {
+    if (!sym || sym.kind !== "fill") return [];
+    const passes = (sym.hatch || []).map((h) => ({ hatch: h }));
+    if (sym.fill) passes.push({ fill: sym.fill, fillOpacity: sym.fillOpacity });
+    return passes;
+  }
+
   function shapeSvg(sym, size) {
-    const s = size || sym.size;
+    const s = size || sym.size || 8;
     const r = s / 2;
     const st = sym.stroke;
     const stroke = st ? `stroke="${st.color}" stroke-opacity="${st.opacity}" stroke-width="${st.weight}"` : "";
@@ -200,16 +208,22 @@
       box.innerHTML = `<svg width="20" height="14"><line x1="1" y1="7" x2="19" y2="7" ${stroke} stroke-linecap="round"/></svg>`;
       return box;
     }
+    // Draw fill passes bottom-up, then the outline on top.
     let defs = "";
-    let fill = 'fill="none"';
-    if (sym.hatch) {
-      const id = "sw" + Math.random().toString(36).slice(2);
-      defs = `<defs>${makeHatchPattern(id, sym.hatch).outerHTML}</defs>`;
-      fill = `fill="url(#${id})"`;
-    } else if (sym.fill) {
-      fill = `fill="${sym.fill}" fill-opacity="${sym.fillOpacity}"`;
+    let rects = "";
+    for (const fp of fillPasses(sym).reverse()) {
+      let fill;
+      if (fp.hatch) {
+        const id = "sw" + Math.random().toString(36).slice(2);
+        defs += makeHatchPattern(id, fp.hatch).outerHTML;
+        fill = `fill="url(#${id})"`;
+      } else {
+        fill = `fill="${fp.fill}" fill-opacity="${fp.fillOpacity}"`;
+      }
+      rects += `<rect x="1" y="1" width="18" height="12" ${fill}/>`;
     }
-    box.innerHTML = `<svg width="20" height="14">${defs}<rect x="1" y="1" width="18" height="12" ${fill} ${stroke}/></svg>`;
+    rects += `<rect x="1" y="1" width="18" height="12" fill="none" ${stroke}/>`;
+    box.innerHTML = `<svg width="20" height="14"><defs>${defs}</defs>${rects}</svg>`;
     return box;
   }
 
@@ -220,7 +234,7 @@
     } else if (node.type === "vector") {
       const st = node.style;
       if (st.type === "simple") {
-        if (st.label) rows.push([swatch(st.symbol), st.label]);
+        rows.push([swatch(st.symbol), st.label || ""]);
       } else {
         for (const it of st.items) rows.push([swatch(it.symbol), it.label]);
         if (st.default) rows.push([swatch(st.default.symbol), st.default.label]);
@@ -321,8 +335,12 @@
     const hatched = syms.some((s) => s.hatch);
     // Canvas is much faster for thousands of features; SVG is only needed for hatch patterns.
     const renderer = hatched ? L.svg({ pane: st.pane }) : L.canvas({ pane: st.pane, tolerance: 0 });
+    // Pattern id for each (symbol, fill pass) that is a hatch.
     const patternIds = new Map();
-    syms.forEach((s, i) => s.hatch && patternIds.set(s, `wm-${node.id}-${i}`));
+    syms.forEach((s, i) => fillPasses(s).forEach((fp, k) => fp.hatch && patternIds.set(`${i}:${k}`, { id: `wm-${node.id}-${i}-${k}`, hatch: fp.hatch })));
+    const symIndex = new Map(syms.map((s, i) => [s, i]));
+    const patternFor = (sym, pass) => (patternIds.get(`${symIndex.get(sym)}:${pass}`) || {}).id;
+    const passCount = Math.max(1, ...syms.map((s) => fillPasses(s).length));
 
     const dynamicSize = !!style.sizeByScale;
     const curSize = () => (dynamicSize ? sizeForScale(style.sizeByScale, scaleAt(map.getZoom())) : undefined);
@@ -334,7 +352,7 @@
       interactive: false,
       style: (f) => {
         const sym = symbolFor(style, f.properties || {});
-        return pathOptions(sym, sym && patternIds.get(sym));
+        return pathOptions(sym, 0, patternFor(sym, 0));
       },
       pointToLayer: (f, latlng) => {
         const sym = symbolFor(style, f.properties || {});
@@ -349,13 +367,33 @@
       },
     });
 
+    // Lower fill passes (extra hatch layers, solid fill under hatches) are drawn as copies of
+    // the polygons beneath the main layer. Listed deepest-first: a LayerGroup assigns ids in
+    // insertion order and adds its layers to the map in id order, which is SVG paint order.
+    const lower = [];
+    for (let k = passCount - 1; k >= 1; k--) {
+      lower.push(
+        L.geoJSON(geojson, {
+          pane: st.pane,
+          renderer,
+          interactive: false,
+          filter: (f) => fillPasses(symbolFor(style, f.properties || {})).length > k,
+          style: (f) => {
+            const sym = symbolFor(style, f.properties || {});
+            return pathOptions(sym, k, patternFor(sym, k));
+          },
+        })
+      );
+    }
+    const result = lower.length ? L.featureGroup([...lower, layer]) : layer;
+
     if (hatched) {
       // The SVG element only exists once the renderer is on the map, so add patterns lazily.
-      layer.once("add", () => {
+      result.once("add", () => {
         const svg = renderer._container;
         let defs = svg.querySelector("defs");
         if (!defs) svg.insertBefore((defs = document.createElementNS(SVG_NS, "defs")), svg.firstChild);
-        for (const [sym, id] of patternIds) defs.appendChild(makeHatchPattern(id, sym.hatch));
+        for (const { id, hatch } of patternIds.values()) defs.appendChild(makeHatchPattern(id, hatch));
       });
     }
 
@@ -370,7 +408,7 @@
     st.features = geojson.features
       .filter((f) => f.geometry && symbolFor(style, f.properties || {}))
       .map((f) => ({ f, bbox: bboxOf(f.geometry.coordinates, [Infinity, Infinity, -Infinity, -Infinity]) }));
-    return layer;
+    return result;
   }
 
   function load(node) {
@@ -382,7 +420,6 @@
         minNativeZoom: node.minNativeZoom,
         maxNativeZoom: node.maxNativeZoom,
         maxZoom: 19,
-        opacity: node.opacity ?? 1,
         // Cache was only built around the watershed; don't ask for tiles far outside it.
         bounds: L.latLngBounds(config.extent).pad(1),
       });
@@ -397,7 +434,6 @@
       })
       .then((gj) => {
         st.layer = buildVector(node, gj);
-        if (node.opacity != null) st.layer.setStyle({ opacity: node.opacity, fillOpacity: node.opacity });
         return st.layer;
       })
       .catch((e) => {
@@ -429,7 +465,11 @@
     if (on) {
       load(node)
         .then((layer) => {
-          if (effectiveVisible(node) && !map.hasLayer(layer)) map.addLayer(layer);
+          if (effectiveVisible(node) && !map.hasLayer(layer)) {
+            map.addLayer(layer);
+            // Zooms while the layer was off didn't resize its icons; catch up now.
+            if (st.onZoom) st.onZoom();
+          }
         })
         .catch((e) => console.error(`Layer "${node.title}" failed to load:`, e));
     } else if (st.layer && map.hasLayer(st.layer)) {
@@ -470,7 +510,11 @@
       } else {
         // Tree is top-to-bottom, so earlier leaves get higher panes.
         st.pane = `wm-pane-${node.id}`;
-        map.createPane(st.pane).style.zIndex = BASE_PANE_Z + (counter.total - counter.i++);
+        const pane = map.createPane(st.pane);
+        pane.style.zIndex = BASE_PANE_Z + (counter.total - counter.i++);
+        // Layer transparency from the web map; applied to the whole pane so it multiplies with
+        // each symbol's own opacity rather than overriding it.
+        if (node.opacity != null) pane.style.opacity = node.opacity;
         const info = node.type === "vector" ? `${node.count.toLocaleString()} features` : "Raster";
         st.row = el(
           "div",

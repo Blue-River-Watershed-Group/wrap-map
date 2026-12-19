@@ -113,6 +113,36 @@ def line_style(s):
     return out
 
 
+def convert_cim_point(cim):
+    """Convert a CIMPointSymbol to a picture or simple marker spec.
+
+    Picture markers keep their image. Vector markers are approximated as a circle using the
+    marker's first fill/stroke colors, since arbitrary CIM vector graphics aren't reproduced.
+
+    :param cim: The ``CIMPointSymbol`` dict.
+    :return: Site symbol spec of kind ``image`` or ``marker``.
+    """
+    for layer in cim.get("symbolLayers", []):
+        if layer.get("enable") is False:
+            continue
+        size_px = round((layer.get("size") or 8) * PT_TO_PX, 2)
+        if layer["type"] == "CIMPictureMarker" and str(layer.get("url", "")).startswith("data:"):
+            return {"kind": "image", "src": layer["url"], "width": size_px, "height": size_px}
+        if layer["type"] == "CIMVectorMarker":
+            fill, fill_op, stroke = None, 0, None
+            for g in layer.get("markerGraphics", []):
+                for gl in (g.get("symbol") or {}).get("symbolLayers", []):
+                    if gl.get("type") == "CIMSolidFill" and fill is None:
+                        fill, fill_op = color(gl.get("color"))
+                    elif gl.get("type") == "CIMSolidStroke" and stroke is None:
+                        stroke = line_style(gl)
+            return {"kind": "marker", "shape": "circle", "size": size_px,
+                    "fill": fill, "fillOpacity": fill_op, "stroke": stroke}
+    print("    warning: CIM point symbol without a supported marker layer; using default dot", file=sys.stderr)
+    return {"kind": "marker", "shape": "circle", "size": 8, "fill": "#333333", "fillOpacity": 1,
+            "stroke": {"color": "#ffffff", "opacity": 1, "weight": 1}}
+
+
 def convert_cim(sym):
     """Convert a CIMSymbolReference (only the layer types this map uses) to the site spec.
 
@@ -120,6 +150,8 @@ def convert_cim(sym):
     :return: Site symbol spec (see ``convert_symbol``).
     """
     cim = sym["symbol"]
+    if cim["type"] == "CIMPointSymbol":
+        return convert_cim_point(cim)
     out = {}
     for layer in cim.get("symbolLayers", []):
         if layer.get("enable") is False:
@@ -304,26 +336,32 @@ def round_coords(coords):
     return [round_coords(c) for c in coords]
 
 
-def fetch_features(url, fields):
+def fetch_features(url, fields, oid_field, where="1=1"):
     """Page through a feature layer's query endpoint and collect all features as GeoJSON.
 
     :param url: Feature layer URL (``.../FeatureServer/N``).
-    :param fields: Attribute names to request.
+    :param fields: Attribute names to keep in the output.
+    :param oid_field: The layer's object-id field, used to order pages.
+    :param where: SQL filter (the web map's definition expression, if any).
     :return: GeoJSON FeatureCollection dict.
     """
     feats = []
     offset = 0
+    # Offset paging is only stable with an explicit order; without one, hosted services can
+    # return overlapping/missing rows across pages. Always order by the real OID field (it is
+    # FID on some of these services, not OBJECTID) and drop it afterwards if unused.
+    out_fields = sorted(set(fields) | {oid_field})
     while True:
         page = get_json(url + "/query", {
-            "where": "1=1",
-            "outFields": ",".join(fields) or "OBJECTID",
+            "where": where,
+            "outFields": ",".join(out_fields),
             "outSR": 4326,
             "maxAllowableOffset": SIMPLIFY_DEG,
             "geometryPrecision": COORD_DECIMALS,
             "returnGeometry": "true",
             "resultOffset": offset,
             "resultRecordCount": PAGE_SIZE,
-            "orderByFields": "OBJECTID" if "OBJECTID" in fields else "",
+            "orderByFields": oid_field,
             "f": "geojson",
         })
         batch = page.get("features", [])
@@ -405,7 +443,7 @@ def build_node(layer, out_dir, center, used_ids):
     :param out_dir: The ``data/`` directory to write layer files into.
     :param center: ``(lon, lat)`` used to probe tile caches.
     :param used_ids: Set of ids already assigned, to keep ids unique.
-    :return: Tree node dict.
+    :return: Tree node dict, or None for an unsupported layer type.
     """
     title = layer.get("title", "Untitled")
     node_id = slugify(title)
@@ -420,6 +458,7 @@ def build_node(layer, out_dir, center, used_ids):
     if lt == "GroupLayer":
         # Web maps list layers bottom-to-top; the site's tree is top-to-bottom like a TOC.
         children = [build_node(c, out_dir, center, used_ids) for c in reversed(layer.get("layers", []))]
+        children = [c for c in children if c]  # unsupported layer types come back as None
         return {**base, "type": "group", "children": children}
 
     if lt == "ArcGISTiledMapServiceLayer":
@@ -444,7 +483,8 @@ def build_node(layer, out_dir, center, used_ids):
         needed &= set(service_fields)
 
         print(f"  vector  {title} ...", end="", flush=True)
-        fc = fetch_features(url, sorted(needed))
+        where = ld.get("definitionExpression") or "1=1"
+        fc = fetch_features(url, sorted(needed), meta.get("objectIdField") or "OBJECTID", where)
         path = out_dir / "layers" / f"{node_id}.json"
         path.write_text(json.dumps(fc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         size = path.stat().st_size
